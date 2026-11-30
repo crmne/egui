@@ -849,6 +849,13 @@ pub struct Row {
     /// One for each `char`.
     pub glyphs: Vec<Glyph>,
 
+    /// Glyphs the shaper made beyond one per `char`, painted with the glyph
+    /// they belong to but never counted as characters.
+    ///
+    /// Only used during layout, then emptied: the mesh holds them after that.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) extra_glyphs: Vec<ExtraGlyph>,
+
     /// Logical size based on font heights etc.
     /// Includes leading and trailing whitespace.
     pub size: Vec2,
@@ -956,6 +963,24 @@ pub struct Glyph {
     pub rtl: bool,
 }
 
+/// A glyph of a shaped cluster that has more glyphs than characters, such as
+/// the two halves of Bengali "ো" drawn on either side of its consonant.
+///
+/// [`Row::glyphs`] keeps one glyph per character, which every cursor and
+/// selection computation counts on, so these are painted right after the
+/// glyph that starts their cluster, and nothing else ever sees them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub(crate) struct ExtraGlyph {
+    /// [`Glyph::cluster`] of the glyph this one is painted with.
+    pub owner: u32,
+
+    /// Where it is in the font texture, with an offset from the owner's
+    /// position rather than its own, so it follows the owner wherever layout
+    /// moves it.
+    pub uv_rect: UvRect,
+}
+
 impl Glyph {
     #[inline]
     pub fn size(&self) -> Vec2 {
@@ -992,11 +1017,11 @@ impl Row {
     /// Returns something in the range `[0, char_count_excluding_newline()]`.
     pub fn char_at(&self, desired_x: f32) -> CharIndex {
         // Left-to-right rows keep the original center test so existing cursor
-        // positions do not move. Right-to-left rows are not monotonic in x, so
-        // the caret is the nearest one instead.
+        // positions do not move, but never stop inside a cluster. Right-to-left
+        // rows are not monotonic in x, so the caret is the nearest one instead.
         if self.glyphs.iter().all(|glyph| !glyph.rtl) {
             for (i, glyph) in self.glyphs.iter().enumerate() {
-                if desired_x < glyph.logical_rect().center().x {
+                if self.is_caret_stop(i) && desired_x < glyph.logical_rect().center().x {
                     return CharIndex(i);
                 }
             }

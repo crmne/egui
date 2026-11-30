@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    ByteRangeExt as _, Galley, Glyph, LayoutJob, LayoutSection, PlacedRow, Row, RowVisuals,
-    VariationCoords,
+    ByteRangeExt as _, ExtraGlyph, Galley, Glyph, LayoutJob, LayoutSection, PlacedRow, Row,
+    RowVisuals, TextFormat, VariationCoords,
     family::FamilyKey,
     font_face::{FontFace, GlyphInfo, ShapedGlyph},
     glyph_atlas::{GlyphAllocation, OutlineGlyph, RasterGlyphAllocation, UvRect},
@@ -68,6 +68,9 @@ struct Paragraph {
 
     pub glyphs: Vec<Glyph>,
 
+    /// See [`Row::extra_glyphs`].
+    pub extra_glyphs: Vec<ExtraGlyph>,
+
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
 
@@ -82,6 +85,7 @@ impl Paragraph {
             cursor_x_px: 0.0,
             section_index_at_start,
             glyphs: vec![],
+            extra_glyphs: vec![],
             empty_paragraph_height: 0.0,
             rtl_runs: vec![],
         }
@@ -275,6 +279,11 @@ fn bidi_levels(text: &str) -> Option<Vec<unicode_bidi::Level>> {
 /// ligatures), zero-width "continuation" glyphs are emitted for the extra
 /// characters so that `glyphs.len() == char_count` — an invariant that all
 /// cursor and selection code relies on.
+///
+/// When a cluster has more glyphs than characters (e.g. Bengali "কো", whose
+/// vowel sign is drawn on both sides of the consonant), the first glyph stands
+/// for the whole cluster and the rest go to [`Paragraph::extra_glyphs`]: see
+/// [`fold_extra_glyphs`].
 #[expect(clippy::too_many_arguments)]
 fn layout_shaped_run(
     fonts: &mut FontsImpl,
@@ -293,14 +302,18 @@ fn layout_shaped_run(
     // so they are not comparable across runs.
     ctx.prev_cluster = None;
 
-    // Track how many glyphs we emit per cluster so we can add zero-width
-    // continuation glyphs when a cluster has more chars than glyphs.
+    // Track the glyphs we emit per cluster so we can add zero-width
+    // continuation glyphs when a cluster has more chars than glyphs, and fold
+    // away the extra ones when it has more glyphs than chars.
     // Cluster ids are byte offsets. RTL shaping visits them in descending
     // order, and a Hebrew letter plus its niqqud can be one cluster, so the
     // logical range is the next higher cluster boundary, not one scalar.
     let cluster_bounds = cluster_boundaries(glyph_buffer, run_text.len());
+    // The shaper gives a right-to-left cluster's glyphs last character first.
+    let rtl = run.rtl == Some(true) && !run.emoji;
     let mut cluster_start_byte: usize = 0;
-    let mut cluster_glyph_count: usize = 0;
+    let mut cluster_first_glyph = paragraph.glyphs.len();
+    let mut cluster_start_px = paragraph.cursor_x_px;
 
     for (info, pos) in iter::zip(glyph_buffer.glyph_infos(), glyph_buffer.glyph_positions()) {
         let glyph_id = skrifa::GlyphId::new(info.glyph_id);
@@ -340,6 +353,15 @@ fn layout_shaped_run(
         if is_new_cluster {
             if ctx.prev_cluster.is_some() {
                 let range = cluster_char_range(&cluster_bounds, cluster_start_byte);
+                let cluster_glyph_count = fold_extra_glyphs(
+                    paragraph,
+                    cluster_first_glyph,
+                    cluster_start_px,
+                    ctx.pixels_per_point,
+                    run_text,
+                    range.clone(),
+                );
+                name_cluster_glyphs(paragraph, cluster_first_glyph, run_text, range.clone(), rtl);
                 emit_continuation_glyphs(
                     ctx,
                     paragraph,
@@ -354,7 +376,8 @@ fn layout_shaped_run(
                 paragraph.cursor_x_px += ctx.extra_letter_spacing * ctx.pixels_per_point;
             }
             cluster_start_byte = cluster as usize;
-            cluster_glyph_count = 0;
+            cluster_first_glyph = paragraph.glyphs.len();
+            cluster_start_px = paragraph.cursor_x_px;
             ctx.is_first_glyph_in_section = false;
         }
         ctx.prev_cluster = Some(cluster);
@@ -462,16 +485,25 @@ fn layout_shaped_run(
             )
         };
         paragraph.glyphs.push(glyph);
-        cluster_glyph_count += 1;
     }
 
     // Emit continuation glyphs for the last cluster in the run.
     if ctx.prev_cluster.is_some() {
+        let range = cluster_char_range(&cluster_bounds, cluster_start_byte);
+        let cluster_glyph_count = fold_extra_glyphs(
+            paragraph,
+            cluster_first_glyph,
+            cluster_start_px,
+            ctx.pixels_per_point,
+            run_text,
+            range.clone(),
+        );
+        name_cluster_glyphs(paragraph, cluster_first_glyph, run_text, range.clone(), rtl);
         emit_continuation_glyphs(
             ctx,
             paragraph,
             run_text,
-            cluster_char_range(&cluster_bounds, cluster_start_byte),
+            range,
             cluster_glyph_count,
             face_metrics,
             text_byte_offset,
@@ -590,6 +622,83 @@ fn cluster_char_range(bounds: &[usize], cluster: usize) -> Range<usize> {
         .find(|&boundary| boundary > cluster)
         .unwrap_or(cluster);
     cluster..end
+}
+
+/// Keep one glyph per character for a cluster that was shaped into more glyphs
+/// than it has characters, and return how many glyphs it now has.
+///
+/// The cluster's glyphs are `paragraph.glyphs[first..]`, and it starts at
+/// `start_px`. The first stays, moved to that start and widened to the advance
+/// of the whole cluster, and stands for the cluster's first character, as a
+/// ligature's glyph does; [`emit_continuation_glyphs`] then adds the others.
+/// The rest move to [`Paragraph::extra_glyphs`], placed relative to that first
+/// glyph, so they follow it through line breaking, alignment and right-to-left
+/// mirroring, and are painted with it.
+///
+/// The first glyph is not always the base: in a right-to-left run a dot below
+/// can come before its letter, offset under it.
+fn fold_extra_glyphs(
+    paragraph: &mut Paragraph,
+    first: usize,
+    start_px: f32,
+    pixels_per_point: f32,
+    run_text: &str,
+    cluster_bytes: Range<usize>,
+) -> usize {
+    let glyph_count = paragraph.glyphs.len().saturating_sub(first);
+    let char_count = run_text
+        .get(cluster_bytes)
+        .map_or(0, |text| text.chars().count());
+    if glyph_count <= char_count.max(1) {
+        return glyph_count;
+    }
+
+    let extras = paragraph.glyphs.split_off(first + 1);
+    let owner = &mut paragraph.glyphs[first];
+    // Keep the owner where it is drawn, by its texture offset.
+    let start_x = start_px.round() / pixels_per_point;
+    owner.uv_rect.offset.x += owner.pos.x - start_x;
+    owner.pos.x = start_x;
+    for extra in &extras {
+        owner.advance_width += extra.advance_width;
+        if extra.uv_rect.is_nothing() {
+            continue;
+        }
+        let mut uv_rect = extra.uv_rect;
+        uv_rect.offset.x += extra.pos.x - owner.pos.x;
+        paragraph.extra_glyphs.push(ExtraGlyph {
+            owner: owner.cluster,
+            uv_rect,
+        });
+    }
+    1
+}
+
+/// Give each glyph of a cluster its own character, in logical order, rather
+/// than all of them the first: a letter and its mark, or the consonant and vowel
+/// sign of Bengali "কা", are one cluster of two glyphs.
+fn name_cluster_glyphs(
+    paragraph: &mut Paragraph,
+    first: usize,
+    run_text: &str,
+    cluster_bytes: Range<usize>,
+    rtl: bool,
+) {
+    let (Some(glyphs), Some(text)) = (
+        paragraph.glyphs.get_mut(first..),
+        run_text.get(cluster_bytes),
+    ) else {
+        return;
+    };
+    if rtl {
+        for (glyph, chr) in iter::zip(glyphs.iter_mut().rev(), text.chars()) {
+            glyph.chr = chr;
+        }
+    } else {
+        for (glyph, chr) in iter::zip(glyphs, text.chars()) {
+            glyph.chr = chr;
+        }
+    }
 }
 
 /// Emit zero-width continuation glyphs when a cluster has more characters than
@@ -1069,6 +1178,7 @@ fn rows_from_paragraphs(
                 row: Arc::new(Row {
                     section_index_at_start: paragraph.section_index_at_start,
                     glyphs: vec![],
+                    extra_glyphs: vec![],
                     visuals: Default::default(),
                     size: vec2(0.0, paragraph.empty_paragraph_height),
                 }),
@@ -1086,6 +1196,7 @@ fn rows_from_paragraphs(
                     row: Arc::new(Row {
                         section_index_at_start: paragraph.section_index_at_start,
                         glyphs: paragraph.glyphs,
+                        extra_glyphs: paragraph.extra_glyphs,
                         visuals: Default::default(),
                         size: vec2(paragraph_width, 0.0),
                     }),
@@ -1138,6 +1249,7 @@ fn line_break(
                     row: Arc::new(Row {
                         section_index_at_start: paragraph.section_index_at_start,
                         glyphs: vec![],
+                        extra_glyphs: vec![],
                         visuals: Default::default(),
                         size: Vec2::ZERO,
                     }),
@@ -1163,6 +1275,7 @@ fn line_break(
                     pos: pos2(0.0, f32::NAN),
                     row: Arc::new(Row {
                         section_index_at_start,
+                        extra_glyphs: extra_glyphs_of(&paragraph.extra_glyphs, &glyphs),
                         glyphs,
                         visuals: Default::default(),
                         size: vec2(paragraph_max_x, 0.0),
@@ -1206,6 +1319,7 @@ fn line_break(
                 pos: pos2(paragraph_min_x, 0.0),
                 row: Arc::new(Row {
                     section_index_at_start,
+                    extra_glyphs: extra_glyphs_of(&paragraph.extra_glyphs, &glyphs),
                     glyphs,
                     visuals: Default::default(),
                     size: vec2(paragraph_max_x - paragraph_min_x, 0.0),
@@ -1214,6 +1328,20 @@ fn line_break(
             });
         }
     }
+}
+
+/// The extra glyphs of a paragraph that belong to the glyphs of one of its rows.
+fn extra_glyphs_of(extra_glyphs: &[ExtraGlyph], glyphs: &[Glyph]) -> Vec<ExtraGlyph> {
+    if extra_glyphs.is_empty() {
+        return vec![];
+    }
+    let mut clusters: Vec<u32> = glyphs.iter().map(|glyph| glyph.cluster).collect();
+    clusters.sort_unstable();
+    extra_glyphs
+        .iter()
+        .filter(|extra| clusters.binary_search(&extra.owner).is_ok())
+        .copied()
+        .collect()
 }
 
 /// Trims the last glyphs in the row and replaces it with an overflow character (e.g. `…`).
@@ -1651,57 +1779,82 @@ fn add_row_backgrounds(point_scale: PointScale, job: &LayoutJob, row: &Row, mesh
 }
 
 fn tessellate_glyphs(point_scale: PointScale, job: &LayoutJob, row: &mut Row, mesh: &mut Mesh) {
+    // Each glyph's extra glyphs are painted right after it, so its vertices
+    // run up to the next glyph's `first_vertex`, as selection colouring expects.
+    // They are in the mesh from now on, and their owners' clusters may be
+    // renumbered (see `Galley::concat`), so the row lets them go.
+    let mut extra_glyphs = core::mem::take(&mut row.extra_glyphs);
+    extra_glyphs.sort_by_key(|extra| extra.owner); // stable: keeps the shaper's order
     for glyph in &mut row.glyphs {
         glyph.first_vertex = mesh.vertices.len() as u32;
-        let uv_rect = glyph.uv_rect;
-        if !uv_rect.is_nothing() {
-            let mut left_top = glyph.pos + uv_rect.offset;
-            left_top.x = point_scale.round_to_pixel(left_top.x);
-            left_top.y = point_scale.round_to_pixel(left_top.y);
-
-            let rect = Rect::from_min_max(left_top, left_top + uv_rect.size);
-            let uv = Rect::from_min_max(
-                pos2(uv_rect.min[0] as f32, uv_rect.min[1] as f32),
-                pos2(uv_rect.max[0] as f32, uv_rect.max[1] as f32),
-            );
-
-            let format = &job.sections[glyph.section_index as usize].format;
-
-            // Color glyphs (e.g. color emoji) are untinted by the tessellator,
-            // which is also where `Color32::PLACEHOLDER` and `override_text_color` are resolved.
-            let color = format.color;
-
-            if format.italics {
-                let idx = mesh.vertices.len() as u32;
-                mesh.add_triangle(idx, idx + 1, idx + 2);
-                mesh.add_triangle(idx + 2, idx + 1, idx + 3);
-
-                let top_offset = rect.height() * 0.25 * Vec2::X;
-
-                mesh.vertices.push(Vertex {
-                    pos: rect.left_top() + top_offset,
-                    uv: uv.left_top(),
-                    color,
-                });
-                mesh.vertices.push(Vertex {
-                    pos: rect.right_top() + top_offset,
-                    uv: uv.right_top(),
-                    color,
-                });
-                mesh.vertices.push(Vertex {
-                    pos: rect.left_bottom(),
-                    uv: uv.left_bottom(),
-                    color,
-                });
-                mesh.vertices.push(Vertex {
-                    pos: rect.right_bottom(),
-                    uv: uv.right_bottom(),
-                    color,
-                });
-            } else {
-                mesh.add_rect_with_uv(rect, uv, color);
+        let format = &job.sections[glyph.section_index as usize].format;
+        add_glyph_quad(point_scale, format, glyph.pos, glyph.uv_rect, mesh);
+        if !extra_glyphs.is_empty() {
+            let start = extra_glyphs.partition_point(|extra| extra.owner < glyph.cluster);
+            for extra in extra_glyphs[start..]
+                .iter()
+                .take_while(|extra| extra.owner == glyph.cluster)
+            {
+                add_glyph_quad(point_scale, format, glyph.pos, extra.uv_rect, mesh);
             }
         }
+    }
+}
+
+/// Paint the glyph at `uv_rect` in the font texture, offset from `pos`.
+fn add_glyph_quad(
+    point_scale: PointScale,
+    format: &TextFormat,
+    pos: Pos2,
+    uv_rect: UvRect,
+    mesh: &mut Mesh,
+) {
+    if uv_rect.is_nothing() {
+        return;
+    }
+    let mut left_top = pos + uv_rect.offset;
+    left_top.x = point_scale.round_to_pixel(left_top.x);
+    left_top.y = point_scale.round_to_pixel(left_top.y);
+
+    let rect = Rect::from_min_max(left_top, left_top + uv_rect.size);
+    let uv = Rect::from_min_max(
+        pos2(uv_rect.min[0] as f32, uv_rect.min[1] as f32),
+        pos2(uv_rect.max[0] as f32, uv_rect.max[1] as f32),
+    );
+
+    // Color glyphs (e.g. color emoji) are untinted by the tessellator,
+    // which is also where `Color32::PLACEHOLDER` and `override_text_color` are resolved.
+    let color = format.color;
+
+    if format.italics {
+        let idx = mesh.vertices.len() as u32;
+        mesh.add_triangle(idx, idx + 1, idx + 2);
+        mesh.add_triangle(idx + 2, idx + 1, idx + 3);
+
+        let top_offset = rect.height() * 0.25 * Vec2::X;
+
+        mesh.vertices.push(Vertex {
+            pos: rect.left_top() + top_offset,
+            uv: uv.left_top(),
+            color,
+        });
+        mesh.vertices.push(Vertex {
+            pos: rect.right_top() + top_offset,
+            uv: uv.right_top(),
+            color,
+        });
+        mesh.vertices.push(Vertex {
+            pos: rect.left_bottom(),
+            uv: uv.left_bottom(),
+            color,
+        });
+        mesh.vertices.push(Vertex {
+            pos: rect.right_bottom(),
+            uv: uv.right_bottom(),
+            color,
+        });
+    } else {
+        mesh.add_rect_with_uv(rect, uv, color);
     }
 }
 
@@ -3274,5 +3427,173 @@ mod tests {
         let glyphs = &galley.rows[0].row.glyphs;
         let details: Vec<_> = glyphs.iter().map(|g| (g.chr, g.advance_width)).collect();
         (galley.size().x, glyphs.len(), details)
+    }
+
+    /// Only a subset of Noto Sans Bengali (OFL), with a space and the letters
+    /// the tests below use.
+    fn bengali_fonts() -> FontsImpl {
+        let mut definitions = FontDefinitions::empty();
+        definitions.font_data.insert(
+            "Bengali".to_owned(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../test_fonts/NotoSansBengali-subset.ttf"
+            ))),
+        );
+        definitions
+            .families
+            .insert(FontFamily::Proportional, vec!["Bengali".to_owned()]);
+        FontsImpl::new(TextOptions::default(), definitions)
+    }
+
+    fn layout_20pt(fonts: &mut FontsImpl, text: &str, wrap_width: f32) -> Galley {
+        let job = LayoutJob::simple(
+            text.to_owned(),
+            FontId::proportional(20.0),
+            Color32::WHITE,
+            wrap_width,
+        );
+        layout(fonts, 1.0, job.into())
+    }
+
+    /// Quads painted on a row: four vertices each, without italics.
+    fn painted_glyphs(row: &Row) -> usize {
+        row.visuals.glyph_vertex_range.len() / 4
+    }
+
+    /// "ো" and "ৌ" are drawn on both sides of their consonant, so the shaper
+    /// makes three glyphs of "কো", two characters. The row still has one glyph
+    /// per character, and all three glyphs are painted.
+    #[test]
+    fn multi_glyph_cluster_keeps_one_glyph_per_char() {
+        let mut fonts = bengali_fonts();
+        // (text, painted glyphs): কা is two glyphs, কো and কৌ three each.
+        for (text, painted) in [
+            ("কো", 3),
+            ("কৌ", 3),
+            ("কাকো", 5),
+            ("কোকা", 5),
+            ("কাকোকা", 7),
+            ("কো কৌ", 6),
+        ] {
+            let galley = layout_20pt(&mut fonts, text, f32::INFINITY);
+            assert_eq!(galley.rows.len(), 1);
+            let row = &galley.rows[0];
+            let chars = text.chars().count();
+            assert_eq!(row.glyphs.len(), chars, "{text:?}: {:?}", row.glyphs);
+            assert_eq!(row.char_count_excluding_newline().0, chars, "{text:?}");
+            assert_eq!(row.text(), text);
+            assert_eq!(galley.end().index.0, chars, "{text:?}");
+            assert_eq!(painted_glyphs(row), painted, "{text:?}");
+            assert!(row.extra_glyphs.is_empty(), "painted, then let go");
+        }
+    }
+
+    #[test]
+    fn multi_glyph_cluster_carets() {
+        let mut fonts = bengali_fonts();
+        // ক া ক ো ক া: the cluster কো is characters 2 and 3.
+        let galley = layout_20pt(&mut fonts, "কাকোকা", f32::INFINITY);
+        let row = &galley.rows[0];
+        let caret = |index: usize| galley.pos_from_cursor(CCursor::new(index)).min.x;
+
+        let cluster = &row.glyphs[2];
+        assert!(0.0 < cluster.advance_width);
+        // The cluster glyph spans its three painted glyphs.
+        let start = row.glyphs[1].max_x();
+        assert!((cluster.pos.x - start).abs() < 1.0, "{:?}", row.glyphs);
+        assert!((caret(2) - cluster.pos.x).abs() < 0.01);
+        assert!((caret(4) - cluster.max_x()).abs() < 1.0);
+        assert!((caret(4) - row.glyphs[4].pos.x).abs() < 1.0);
+        assert!((caret(6) - row.size.x).abs() < 1.0);
+        // Carets move right, one character at a time, past the cluster too.
+        for index in 1..=6 {
+            assert!(caret(index - 1) <= caret(index), "caret {index}");
+        }
+
+        // A click on either half of the cluster lands at one of its edges,
+        // never between ক and ো.
+        let y = row.rect().center().y;
+        let mid = cluster.pos.x + cluster.advance_width * 0.5;
+        assert_eq!(row.char_at(mid - 1.0).0, 2);
+        assert_eq!(row.char_at(mid + 1.0).0, 4);
+        for i in 0..=(row.size.x as usize) {
+            let index = galley.cursor_from_pos(vec2(i as f32, y)).index.0;
+            assert_ne!(index, 3, "x = {i}");
+        }
+        // At the end of the text too.
+        let galley = layout_20pt(&mut fonts, "কাকো", f32::INFINITY);
+        let row = &galley.rows[0];
+        let end = galley.cursor_from_pos(vec2(row.size.x - 1.0, row.rect().center().y));
+        assert_eq!(end.index.0, 4);
+        assert!((galley.pos_from_cursor(end).min.x - row.size.x).abs() < 1.0);
+    }
+
+    /// Selecting a cluster colours the vertices from its glyph's `first_vertex`
+    /// up to the next glyph's, which must hold all three painted glyphs.
+    #[test]
+    fn multi_glyph_cluster_selection_covers_its_painted_glyphs() {
+        let mut fonts = bengali_fonts();
+        let galley = layout_20pt(&mut fonts, "কাকোকা", f32::INFINITY);
+        let row = &galley.rows[0];
+        let first_vertex = |index: usize| row.glyphs[index].first_vertex as usize;
+        assert_eq!(first_vertex(2) - first_vertex(1), 4, "া is one quad");
+        assert_eq!(
+            first_vertex(4) - first_vertex(2),
+            3 * 4,
+            "কো is three quads"
+        );
+        assert_eq!(first_vertex(3), first_vertex(4), "ো has no quad of its own");
+    }
+
+    #[test]
+    fn multi_glyph_clusters_wrap_with_their_glyphs() {
+        let mut fonts = bengali_fonts();
+        let text = "কো কৌ কো";
+        let wide = layout_20pt(&mut fonts, "কো", f32::INFINITY);
+        let galley = layout_20pt(&mut fonts, text, wide.rows[0].size.x * 1.5);
+        assert_eq!(galley.rows.len(), 3);
+        let mut chars = 0;
+        for row in &galley.rows {
+            assert_eq!(painted_glyphs(row), 3, "{:?}", row.glyphs);
+            // Every quad is on the row, beside its cluster.
+            for vertex in &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()] {
+                assert!(-2.0 <= vertex.pos.x && vertex.pos.x <= wide.rows[0].size.x + 2.0);
+            }
+            chars += row.char_count_excluding_newline().0;
+        }
+        assert_eq!(chars, text.chars().count());
+    }
+
+    /// Noto Sans Arabic draws a dotted letter as a dotless one plus its dots:
+    /// "ب" is two glyphs, one character.
+    #[test]
+    fn arabic_dots_keep_one_glyph_per_char() {
+        let mut definitions = FontDefinitions::empty();
+        definitions.font_data.insert(
+            "Arabic".to_owned(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../test_fonts/NotoSansArabic-subset.ttf"
+            ))),
+        );
+        definitions
+            .families
+            .insert(FontFamily::Proportional, vec!["Arabic".to_owned()]);
+        let mut fonts = FontsImpl::new(TextOptions::default(), definitions);
+        // (text, painted glyphs): مرحبا has one dotted letter, ب.
+        for (text, painted) in [("مرحبا", 6), ("سلام", 4), ("السلام عليكم", 12)]
+        {
+            let galley = layout_20pt(&mut fonts, text, f32::INFINITY);
+            let row = &galley.rows[0];
+            assert_eq!(row.glyphs.len(), text.chars().count(), "{text:?}");
+            assert_eq!(painted_glyphs(row), painted, "{text:?}");
+            // The row is in visual order; by cluster it is the text.
+            let mut glyphs = row.glyphs.clone();
+            glyphs.sort_by_key(|glyph| glyph.cluster);
+            assert_eq!(glyphs.iter().map(|g| g.chr).collect::<String>(), text);
+            // Every glyph that advances keeps to its own place.
+            for pair in row.glyphs.windows(2) {
+                assert!(pair[0].max_x() <= pair[1].pos.x + 1.0, "{text:?}: {pair:?}");
+            }
+        }
     }
 }
