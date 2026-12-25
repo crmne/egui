@@ -20,7 +20,7 @@ use egui::accesskit;
 use egui::{Pos2, Rect, Theme, Vec2, ViewportBuilder, ViewportCommand, ViewportId, ViewportInfo};
 pub use winit;
 
-// TODO(emilk): remove once we are on a winit with https://github.com/rust-windowing/winit/pull/4732
+// macOS can still report an unknown scroll source, so keep a fallback for that case.
 #[cfg(target_os = "macos")]
 mod macos_scroll_momentum;
 
@@ -437,8 +437,13 @@ impl State {
                     consumed: self.egui_ctx.egui_wants_pointer_input(),
                 }
             }
-            WindowEvent::MouseWheel { delta, phase, .. } => {
-                self.on_mouse_wheel(window, *delta, *phase);
+            WindowEvent::MouseWheel {
+                delta,
+                phase,
+                source,
+                ..
+            } => {
+                self.on_mouse_wheel(window, *delta, *phase, *source);
                 EventResponse {
                     repaint: true,
                     consumed: self.egui_ctx.egui_wants_pointer_input(),
@@ -1085,6 +1090,7 @@ impl State {
         window: &Window,
         delta: winit::event::MouseScrollDelta,
         phase: winit::event::TouchPhase,
+        source: winit::event::ScrollSource,
     ) {
         let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
 
@@ -1100,31 +1106,18 @@ impl State {
             };
             let phase = to_egui_touch_phase(phase);
             let modifiers = self.modifiers;
-
-            // winit doesn't tell us what is driving the scroll, and collapses the macOS
-            // momentum phase into the regular `TouchPhase`, so we detect that ourselves.
-            // TODO(emilk): use `WindowEvent::MouseWheel::source` once we are on a winit
-            // with https://github.com/rust-windowing/winit/pull/4732
-            let source = cfg_select! {
-                target_os = "macos" => {
-                    if self
+            let macos_momentum = if source == winit::event::ScrollSource::Unknown {
+                cfg_select! {
+                    target_os = "macos" => self
                         .scroll_momentum_monitor
                         .as_ref()
-                        .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum())
-                    {
-                        egui::MouseWheelSource::Momentum
-                    } else {
-                        // On macOS, only trackpads (and the Magic Mouse) report precise deltas:
-                        match unit {
-                            egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
-                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                                egui::MouseWheelSource::Wheel
-                            }
-                        }
-                    }
+                        .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum()),
+                    _ => false,
                 }
-                _ => egui::MouseWheelSource::Unknown,
+            } else {
+                false
             };
+            let source = to_egui_mouse_wheel_source(source, unit, macos_momentum);
 
             self.egui_input.events.push(egui::Event::MouseWheel {
                 unit,
@@ -1493,6 +1486,35 @@ impl State {
         } else {
             window.set_cursor_visible(false);
         }
+    }
+}
+
+fn to_egui_mouse_wheel_source(
+    source: winit::event::ScrollSource,
+    _unit: egui::MouseWheelUnit,
+    _macos_momentum: bool,
+) -> egui::MouseWheelSource {
+    use egui::MouseWheelSource as EguiSource;
+    use winit::event::ScrollSource as WinitSource;
+
+    match source {
+        WinitSource::Wheel => EguiSource::Wheel,
+        WinitSource::Finger => EguiSource::Trackpad,
+        WinitSource::Momentum => EguiSource::Momentum,
+        WinitSource::Unknown => cfg_select! {
+            target_os = "macos" => {
+                if _macos_momentum {
+                    EguiSource::Momentum
+                } else {
+                    match _unit {
+                        egui::MouseWheelUnit::Point => EguiSource::Trackpad,
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => EguiSource::Wheel,
+                    }
+                }
+            }
+            _ => EguiSource::Unknown,
+        },
+        _ => EguiSource::Unknown,
     }
 }
 
@@ -2841,7 +2863,61 @@ mod tests {
 
 #[cfg(test)]
 mod scroll_tests {
-    use super::{WAYLAND_TOUCHPAD_SCALE, pixel_scroll_delta};
+    use super::{WAYLAND_TOUCHPAD_SCALE, pixel_scroll_delta, to_egui_mouse_wheel_source};
+
+    #[test]
+    fn winit_scroll_sources_map_to_egui_sources() {
+        use egui::MouseWheelSource as EguiSource;
+        use winit::event::ScrollSource as WinitSource;
+
+        let cases = [
+            (WinitSource::Wheel, EguiSource::Wheel),
+            (WinitSource::Finger, EguiSource::Trackpad),
+            (WinitSource::Momentum, EguiSource::Momentum),
+        ];
+
+        for (winit_source, egui_source) in cases {
+            assert_eq!(
+                to_egui_mouse_wheel_source(winit_source, egui::MouseWheelUnit::Line, true,),
+                egui_source,
+                "an explicit Winit source takes precedence over the macOS fallback"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn unknown_winit_scroll_source_keeps_the_macos_fallback() {
+        use egui::MouseWheelSource as EguiSource;
+        use winit::event::ScrollSource as WinitSource;
+
+        assert_eq!(
+            to_egui_mouse_wheel_source(WinitSource::Unknown, egui::MouseWheelUnit::Point, false,),
+            EguiSource::Trackpad
+        );
+        assert_eq!(
+            to_egui_mouse_wheel_source(WinitSource::Unknown, egui::MouseWheelUnit::Line, false,),
+            EguiSource::Wheel
+        );
+        assert_eq!(
+            to_egui_mouse_wheel_source(WinitSource::Unknown, egui::MouseWheelUnit::Line, true,),
+            EguiSource::Momentum
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn unknown_winit_scroll_source_stays_unknown_without_macos_fallback() {
+        use egui::MouseWheelSource as EguiSource;
+        use winit::event::ScrollSource as WinitSource;
+
+        for unit in [egui::MouseWheelUnit::Point, egui::MouseWheelUnit::Line] {
+            assert_eq!(
+                to_egui_mouse_wheel_source(WinitSource::Unknown, unit, true),
+                EguiSource::Unknown
+            );
+        }
+    }
 
     #[test]
     fn pixel_scroll_deltas_are_in_points() {

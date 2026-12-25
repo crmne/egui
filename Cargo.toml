@@ -334,4 +334,5 @@ significant_drop_tightening = "allow" # Too many false positives
 # `WindowExtWayland::notify_presentation_paused` (rust-windowing/winit#4709, #4710).
 # Also carries the macOS quit-as-close, accent picker, Wayland file drop, Wayland runtime globals,
 # macOS scale-change redraw and Windows minimum size patches: crmne/winit apps-0.30.
-winit = { git = "https://github.com/crmne/winit", rev = "a916067532f227a92d4f2093480c3d38f49cba22" }
+# `ScrollSource` for egui-winit comes from crmne/winit#15; pin its PR head until it merges.
+winit = { git = "https://github.com/crmne/winit", rev = "eb11835f9bf38450dcca24b8f9ca8db6db448d9d" }
