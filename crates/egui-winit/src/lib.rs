@@ -1499,7 +1499,11 @@ fn to_egui_mouse_wheel_source(
 
     match source {
         WinitSource::Wheel => EguiSource::Wheel,
-        WinitSource::Finger => EguiSource::Trackpad,
+        WinitSource::Finger => cfg_select! {
+            // Wayland finger scrolling is non-elastic and should stop at list edges.
+            target_os = "linux" => EguiSource::Unknown,
+            _ => EguiSource::Trackpad,
+        },
         WinitSource::Momentum => EguiSource::Momentum,
         WinitSource::Unknown => cfg_select! {
             target_os = "macos" => {
@@ -2870,9 +2874,14 @@ mod scroll_tests {
         use egui::MouseWheelSource as EguiSource;
         use winit::event::ScrollSource as WinitSource;
 
+        let finger_source = if cfg!(target_os = "linux") {
+            EguiSource::Unknown
+        } else {
+            EguiSource::Trackpad
+        };
         let cases = [
             (WinitSource::Wheel, EguiSource::Wheel),
-            (WinitSource::Finger, EguiSource::Trackpad),
+            (WinitSource::Finger, finger_source),
             (WinitSource::Momentum, EguiSource::Momentum),
         ];
 
